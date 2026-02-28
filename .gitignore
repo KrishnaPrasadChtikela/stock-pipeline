@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Environment
+.env
+
+# Airflow runtime
+airflow/logs/
+airflow/plugins/
+
+# Spark checkpoints
+spark-checkpoint/
+
+# Docker volumes
+postgres-data/
+
+# OS
+.DS_Store
+*.swp
+
+# IDE
+.idea/
+.vscode/

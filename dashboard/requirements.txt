@@ -1,0 +1,16 @@
+# Dashboard UI
+streamlit==1.31.0
+streamlit-autorefresh==1.0.1
+
+# Charts (candlestick, RSI, MACD, volume)
+plotly==5.19.0
+
+# Data manipulation + indicator maths
+pandas==2.2.0
+numpy==1.26.4
+
+# PostgreSQL driver
+psycopg2-binary==2.9.9
+
+# Utilities
+python-dotenv==1.0.1

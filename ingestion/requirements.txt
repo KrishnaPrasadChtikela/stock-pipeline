@@ -1,0 +1,8 @@
+# Kafka client for Python
+kafka-python==2.0.2
+
+# Stock market data (free, no API key required)
+yfinance==0.2.36
+
+# Utilities
+python-dotenv==1.0.1

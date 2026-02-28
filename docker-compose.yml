@@ -1,0 +1,271 @@
+# ═══════════════════════════════════════════════════════════════
+#  Stock Market Data Pipeline — Docker Compose
+#
+#  Services (in startup order):
+#    zookeeper        → kafka → kafka-ui
+#    postgres
+#    airflow-init     → airflow-webserver + airflow-scheduler
+#    spark-master     → spark-worker
+#    streamlit
+#
+#  Port summary:
+#    8080  Kafka-UI          (visual Kafka browser)
+#    8081  Airflow UI        (pipeline orchestration)
+#    8082  Spark Master UI   (job monitoring)
+#    8501  Streamlit         (trading dashboard)
+#    5432  PostgreSQL
+#    9092  Kafka (from host)
+#    2181  Zookeeper
+# ═══════════════════════════════════════════════════════════════
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.8.1
+  env_file: .env
+  environment:
+    AIRFLOW__CORE__EXECUTOR: ${AIRFLOW__CORE__EXECUTOR}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY}
+    AIRFLOW__CORE__LOAD_EXAMPLES: ${AIRFLOW__CORE__LOAD_EXAMPLES}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW__WEBSERVER__SECRET_KEY}
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: ${AIRFLOW__WEBSERVER__EXPOSE_CONFIG}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ./airflow/plugins:/opt/airflow/plugins
+    - ./ingestion:/opt/airflow/ingestion        # producer.py accessible from DAG
+    - ./processing:/opt/spark-jobs              # spark_job.py accessible from DAG
+    - /var/run/docker.sock:/var/run/docker.sock # lets Airflow run docker exec
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks:
+    - stock-net
+
+services:
+
+  # ─────────────────────────────────────────────
+  #  ZOOKEEPER — Kafka coordinator
+  # ─────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    container_name: zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: ${ZOOKEEPER_PORT:-2181}
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "${ZOOKEEPER_PORT:-2181}:2181"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - stock-net
+
+  # ─────────────────────────────────────────────
+  #  KAFKA — Message broker
+  # ─────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"    # used by host machine (producer.py runs locally)
+      - "29092:29092"                  # used inside Docker (Spark, Airflow)
+    environment:
+      KAFKA_BROKER_ID: ${KAFKA_BROKER_ID:-1}
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - stock-net
+
+  # ─────────────────────────────────────────────
+  #  KAFKA-UI — Visual message browser at :8080
+  # ─────────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "${KAFKA_UI_PORT:-8080}:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: stock-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - stock-net
+
+  # ─────────────────────────────────────────────
+  #  POSTGRESQL — Storage for stock data + Airflow metadata
+  # ─────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: postgres
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - stock-net
+
+  # ─────────────────────────────────────────────
+  #  AIRFLOW INIT — one-time DB setup
+  # ─────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        pip install kafka-python psycopg2-binary --quiet
+        # Install docker CLI so Airflow can run 'docker exec spark-master ...'
+        curl -fsSL https://download.docker.com/linux/static/stable/aarch64/docker-27.4.0.tgz \
+          | tar -xz --strip-components=1 -C /usr/local/bin docker/docker 2>/dev/null || true
+        airflow db migrate
+        airflow users create \
+          --username ${AIRFLOW_ADMIN_USER} \
+          --password ${AIRFLOW_ADMIN_PASSWORD} \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email ${AIRFLOW_ADMIN_EMAIL} || true
+        echo "Airflow initialised."
+    restart: "no"
+
+  # ─────────────────────────────────────────────
+  #  AIRFLOW WEBSERVER — UI at :8081
+  # ─────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    restart: unless-stopped
+    command: webserver
+    ports:
+      - "${AIRFLOW_PORT:-8081}:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ─────────────────────────────────────────────
+  #  AIRFLOW SCHEDULER — triggers DAG runs
+  # ─────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    restart: unless-stopped
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ─────────────────────────────────────────────
+  #  SPARK MASTER — cluster coordinator, UI at :8082
+  #  Uses official Apache Spark image.
+  #  spark-submit runs here via start.sh or Airflow.
+  # ─────────────────────────────────────────────
+  spark-master:
+    image: apache/spark:3.5.3
+    container_name: spark-master
+    restart: unless-stopped
+    user: root
+    command: bash -c "/opt/spark/sbin/start-master.sh && tail -f /opt/spark/logs/*"
+    ports:
+      - "8082:8080"   # Spark Web UI
+      - "7077:7077"   # Spark master submit port
+    volumes:
+      - ./processing:/opt/spark-jobs
+    networks:
+      - stock-net
+
+  # ─────────────────────────────────────────────
+  #  SPARK WORKER — executes tasks assigned by master
+  # ─────────────────────────────────────────────
+  spark-worker:
+    image: apache/spark:3.5.3
+    container_name: spark-worker
+    restart: unless-stopped
+    user: root
+    depends_on:
+      - spark-master
+    command: bash -c "/opt/spark/sbin/start-worker.sh spark://spark-master:7077 && tail -f /opt/spark/logs/*"
+    environment:
+      SPARK_WORKER_MEMORY: 1G
+      SPARK_WORKER_CORES: "2"
+    volumes:
+      - ./processing:/opt/spark-jobs
+    networks:
+      - stock-net
+
+  # ─────────────────────────────────────────────
+  #  STREAMLIT — Trading dashboard at :8501
+  # ─────────────────────────────────────────────
+  streamlit:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: streamlit
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8501:8501"
+    environment:
+      DB_HOST:     postgres
+      DB_PORT:     "5432"
+      DB_NAME:     ${POSTGRES_DB}
+      DB_USER:     ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+    networks:
+      - stock-net
+
+# ─────────────────────────────────────────────
+#  SHARED NETWORK
+# ─────────────────────────────────────────────
+networks:
+  stock-net:
+    driver: bridge
+    name: stock-net
+
+# ─────────────────────────────────────────────
+#  NAMED VOLUMES
+# ─────────────────────────────────────────────
+volumes:
+  postgres-data:
+    name: stock-postgres-data
